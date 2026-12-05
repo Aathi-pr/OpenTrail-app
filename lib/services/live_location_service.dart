@@ -5,6 +5,7 @@ import 'package:open_trail/models/rider_location_model.dart';
 class LiveLocationService {
   final DatabaseReference _db = FirebaseDatabase.instance.ref();
 
+
   Future<void> updateLocation({
     required String rideId,
     required String uid,
@@ -60,12 +61,71 @@ class LiveLocationService {
         .child(rideId)
         .child(uid)
         .onDisconnect()
-        .update({"isOnline": false, "updatedAt": ServerValue.timestamp});
+        .update({
+          "isOnline": false,
+          "updatedAt": ServerValue.timestamp,
+        });
   }
 
-  // ===========================
-  // SOS
-  // ===========================
+
+  Future<void> recordRideLocation({
+    required String rideId,
+    required String uid,
+    required Position position,
+  }) async {
+    final historyRef = _db
+        .child("ride_location_history")
+        .child(rideId)
+        .child(uid)
+        .push();
+
+    await historyRef.set({
+      "latitude": position.latitude,
+      "longitude": position.longitude,
+      "speed": position.speed,
+      "timestamp": ServerValue.timestamp,
+    });
+  }
+
+  Future<List<Map<String, dynamic>>> getRideLocationHistory({
+    required String rideId,
+    required String uid,
+  }) async {
+    final snapshot = await _db
+        .child("ride_location_history")
+        .child(rideId)
+        .child(uid)
+        .get();
+
+    if (!snapshot.exists || snapshot.value == null) {
+      return [];
+    }
+
+    final rawData = snapshot.value;
+
+    if (rawData is! Map) {
+      return [];
+    }
+
+    final data = Map<dynamic, dynamic>.from(rawData);
+
+    final points = data.values
+        .whereType<Map>()
+        .map(
+          (point) => Map<String, dynamic>.from(point),
+        )
+        .toList();
+
+    points.sort((a, b) {
+      final timestampA = (a["timestamp"] as num?)?.toInt() ?? 0;
+      final timestampB = (b["timestamp"] as num?)?.toInt() ?? 0;
+
+      return timestampA.compareTo(timestampB);
+    });
+
+    return points;
+  }
+
 
   Future<void> setSOS({
     required String rideId,
@@ -78,7 +138,14 @@ class LiveLocationService {
     });
   }
 
-  Future<void> clearSOS({required String rideId, required String uid}) async {
-    await setSOS(rideId: rideId, uid: uid, active: false);
+  Future<void> clearSOS({
+    required String rideId,
+    required String uid,
+  }) async {
+    await setSOS(
+      rideId: rideId,
+      uid: uid,
+      active: false,
+    );
   }
 }

@@ -34,6 +34,7 @@ import 'package:open_trail/services/waypoint_service.dart';
 
 import 'package:open_trail/widgets/inline_search_bar.dart';
 import 'package:open_trail/widgets/inline_search_results.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 
 class MapPage extends StatefulWidget {
   const MapPage({super.key, this.rideDocumentId, this.initialRide});
@@ -70,7 +71,6 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
   bool get _isCommunityRide => _currentRide?.isCommunityRide == true;
 
   LatLng? _searchedLocation;
-
   String? _searchedLocationLabel;
 
   List<LatLng> _remainingRoute = [];
@@ -85,21 +85,27 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
   bool _routeReceived = false;
 
   bool _isBuildingRideRoute = false;
+  int _rideRouteRequestId = 0;
 
   String? _lastBuiltDestinationKey;
 
-  LatLng? _meetingPoint;
+  List<LatLng> _lastNavigationRemainingRoute = [];
+  List<LatLng> _lastNavigationCompletedRoute = [];
 
+  int _destinationChangeRequestId = 0;
+
+  LatLng? _meetingPoint;
   List<LatLng> _meetingPointRoute = [];
 
   bool _isBuildingMeetingPointRoute = false;
+  int _meetingRouteRequestId = 0;
 
   LatLng? _lastMeetingRouteStart;
 
   static const _meetingPointRouteRefreshDistanceMeters = 100.0;
 
   bool _isNavigating = false;
-
+  bool _hasReachedDestination = false;
   bool _arrivalHandled = false;
 
   List<NavigationStep> _steps = [];
@@ -112,24 +118,28 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
 
   Timer? _turnBannerTimer;
 
-  bool _resumeNavigationAfterLocation = false;
-
   Position? _currentPosition;
 
   LatLng? _restoredMapCenter;
-
   double? _restoredMapZoom;
 
   bool _restoredFromCache = false;
 
   bool isSatelliteMode = false;
 
+  LatLng? _lastCameraFollowPosition;
+
+  static const _cameraFollowDistanceMeters = 8.0;
+
+  LatLng? _lastRenderedPosition;
+
+  static const _visualPositionUpdateDistanceMeters = 2.0;
+
   final Map<String, List<LatLng>> _leaderRoutes = {};
 
   int _leaderRouteRequestId = 0;
 
   bool _isLoadingLeaderRoutes = false;
-
   bool _needsLeaderRouteRefresh = false;
 
   Timer? _leaderRouteRefreshTimer;
@@ -142,7 +152,7 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
 
   static const _leaderRouteRefreshInterval = Duration(seconds: 8);
 
-  static const _leaderRouteEndpointMinDistanceMeters = 12;
+  static const _leaderRouteEndpointMinDistanceMeters = 12.0;
 
   final TextEditingController _searchController = TextEditingController();
 
@@ -151,28 +161,31 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
   List<dynamic> _searchResults = [];
 
   bool _showSearch = false;
-
   bool _isSearching = false;
 
   String _searchQuery = "";
 
+  int _searchRequestId = 0;
+
   final TextEditingController _waypointSearchController =
       TextEditingController();
 
-  bool _showWaypointSearch = false;
+  Timer? _waypointSearchDebounce;
 
+  bool _showWaypointSearch = false;
   bool _isWaypointSearching = false;
 
   String _waypointSearchQuery = "";
 
   List<dynamic> _waypointSearchResults = [];
 
+  int _waypointSearchRequestId = 0;
+
   late final Stream<List<RiderLocationModel>> _ridersStream;
 
   StreamSubscription<List<RiderLocationModel>>? _memberLocationsSubscription;
 
   List<RiderLocationModel> _allRiders = [];
-
   List<RiderLocationModel> _otherRiders = [];
 
   late final Stream<List<WaypointModel>> _waypointsStream;
@@ -180,8 +193,6 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
   StreamSubscription<List<WaypointModel>>? _waypointSubscription;
 
   List<WaypointModel> _waypoints = [];
-
-  Key _sosOverlayKey = UniqueKey();
 
   StreamSubscription<Position>? _positionSubscription;
 
@@ -191,13 +202,15 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
 
   static const _locationPushInterval = Duration(seconds: 4);
 
-  static const _locationPushMinDistanceMeters = 8;
+  static const _locationPushMinDistanceMeters = 8.0;
 
   bool _isLoadingLocation = true;
 
   bool _isLocationServiceDisabled = false;
 
   String _cachedUserName = "You";
+
+  Key _sosOverlayKey = UniqueKey();
 
   @override
   void initState() {
@@ -236,7 +249,31 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
     _listenToConvoy();
     _listenToWaypoints();
 
-    _initializeLocation();
+    unawaited(_initializeLocation());
+  }
+
+  void _clearRideRouteState({bool clearDestinationKey = true}) {
+    _remainingRoute = [];
+    _completedRoute = [];
+
+    _remainingDistanceMeters = null;
+    _remainingDurationSeconds = null;
+
+    _routeDistanceMeters = null;
+    _routeDurationSeconds = null;
+
+    _steps = [];
+    _currentStep = 0;
+    _distanceToNextTurn = 0;
+
+    _routeReceived = false;
+
+    _lastNavigationRemainingRoute = [];
+    _lastNavigationCompletedRoute = [];
+
+    if (clearDestinationKey) {
+      _lastBuiltDestinationKey = null;
+    }
   }
 
   void _applyRideData(RideModel ride) {
@@ -251,8 +288,23 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
         longitude.isFinite) {
       final destination = LatLng(latitude, longitude);
 
+      final destinationKey = '${destination.latitude},${destination.longitude}';
+
+      final destinationChanged =
+          _lastBuiltDestinationKey != null &&
+          _lastBuiltDestinationKey != destinationKey;
+
+      if (destinationChanged) {
+        _clearRideRouteState(clearDestinationKey: true);
+      }
+
       _searchedLocation = destination;
       _searchedLocationLabel = ride.destination;
+    } else {
+      _searchedLocation = null;
+      _searchedLocationLabel = null;
+
+      _clearRideRouteState(clearDestinationKey: true);
     }
 
     if (ride.isCommunityRide &&
@@ -269,6 +321,131 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
       _meetingPointRoute = [];
       _lastMeetingRouteStart = null;
     }
+
+    if (ride.status == RideStatus.ended) {
+      _isNavigating = false;
+      _hasReachedDestination = false;
+      _arrivalHandled = true;
+    }
+  }
+
+  List<LatLng> _cleanRoute(Iterable<LatLng> route) {
+    final cleaned = <LatLng>[];
+
+    for (final point in route) {
+      if (!point.latitude.isFinite || !point.longitude.isFinite) {
+        continue;
+      }
+
+      if (point.latitude < -90 ||
+          point.latitude > 90 ||
+          point.longitude < -180 ||
+          point.longitude > 180) {
+        continue;
+      }
+
+      cleaned.add(point);
+    }
+
+    return cleaned;
+  }
+
+  List<LatLng> _anchorRouteToCurrentPosition(List<LatLng> route) {
+    final position = _currentPosition;
+
+    final validRoute = _cleanRoute(route);
+
+    if (position == null || validRoute.isEmpty) {
+      return validRoute;
+    }
+
+    if (!position.latitude.isFinite || !position.longitude.isFinite) {
+      return validRoute;
+    }
+
+    final current = LatLng(position.latitude, position.longitude);
+
+    final distanceToRouteStart = const Distance().as(
+      LengthUnit.Meter,
+      current,
+      validRoute.first,
+    );
+
+    if (distanceToRouteStart < 5) {
+      validRoute[0] = current;
+      return validRoute;
+    }
+
+    return [current, ...validRoute];
+  }
+
+  bool _sameRoute(
+    List<LatLng> a,
+    List<LatLng> b, {
+    double toleranceMeters = 2.5,
+  }) {
+    if (a.length != b.length) {
+      return false;
+    }
+
+    if (a.isEmpty) {
+      return true;
+    }
+
+    final distance = const Distance();
+
+    for (var i = 0; i < a.length; i++) {
+      if (distance.as(LengthUnit.Meter, a[i], b[i]) > toleranceMeters) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  void _followNavigationCamera(LatLng position) {
+    final previous = _lastCameraFollowPosition;
+
+    if (previous != null) {
+      final moved = const Distance().as(LengthUnit.Meter, previous, position);
+
+      if (moved < _cameraFollowDistanceMeters) {
+        return;
+      }
+    }
+
+    _lastCameraFollowPosition = position;
+
+    _animatedMapController.animateTo(dest: position, zoom: 18);
+  }
+
+  void _resetMapFollowState() {
+    _lastCameraFollowPosition = null;
+    _lastRenderedPosition = null;
+  }
+
+  void _updateVisiblePosition(Position position) {
+    final current = LatLng(position.latitude, position.longitude);
+
+    final previous = _lastRenderedPosition;
+
+    if (previous != null) {
+      final moved = const Distance().as(LengthUnit.Meter, previous, current);
+
+      if (moved < _visualPositionUpdateDistanceMeters) {
+        return;
+      }
+    }
+
+    _lastRenderedPosition = current;
+
+    if (!mounted) {
+      return;
+    }
+
+    setState(() {
+      _currentPosition = position;
+    });
   }
 
   Future<void> _buildRideRoute({bool startNavigationAfterRoute = false}) async {
@@ -279,9 +456,21 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
       return;
     }
 
+    if (_currentRide?.status != RideStatus.active) {
+      return;
+    }
+
+    if (_hasReachedDestination) {
+      return;
+    }
+
+    if (!position.latitude.isFinite || !position.longitude.isFinite) {
+      return;
+    }
+
     final start = LatLng(position.latitude, position.longitude);
 
-    final destinationKey = "${destination.latitude},${destination.longitude}";
+    final destinationKey = '${destination.latitude},${destination.longitude}';
 
     if (_isBuildingRideRoute) {
       return;
@@ -293,6 +482,8 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
       return;
     }
 
+    final requestId = ++_rideRouteRequestId;
+
     _isBuildingRideRoute = true;
 
     try {
@@ -301,20 +492,16 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
         destination: destination,
       );
 
-      if (!mounted) {
+      if (!mounted || requestId != _rideRouteRequestId) {
         return;
       }
 
       final navigationState = _navigationService.state;
 
-      final route = List<LatLng>.from(navigationState?.remainingRoute ?? []);
-
-      route.removeWhere(
-        (point) => !point.latitude.isFinite || !point.longitude.isFinite,
-      );
+      var route = _cleanRoute(navigationState?.remainingRoute ?? const []);
 
       if (route.isEmpty) {
-        route.add(destination);
+        route = [destination];
       } else {
         final lastPoint = route.last;
 
@@ -329,42 +516,57 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
         }
       }
 
+      final completedRoute = _cleanRoute(
+        navigationState?.completedRoute ?? const [],
+      );
+
+      final displayedRoute = _anchorRouteToCurrentPosition(route);
+
+      final remainingDistance = navigationState?.remainingDistance;
+
+      final remainingDuration = navigationState?.remainingDuration;
+
+      if (!mounted || requestId != _rideRouteRequestId) {
+        return;
+      }
+
       setState(() {
         _searchedLocation = destination;
 
-        _remainingRoute = route;
+        _remainingRoute = displayedRoute;
+        _completedRoute = completedRoute;
 
-        _completedRoute = List<LatLng>.from(
-          navigationState?.completedRoute ?? [],
-        );
+        _remainingDistanceMeters = remainingDistance;
+        _remainingDurationSeconds = remainingDuration;
 
-        _remainingDistanceMeters = navigationState?.remainingDistance;
+        _routeDistanceMeters = remainingDistance;
+        _routeDurationSeconds = remainingDuration;
 
-        _remainingDurationSeconds = navigationState?.remainingDuration;
+        _steps = List<NavigationStep>.from(navigationState?.steps ?? const []);
 
-        _routeDistanceMeters = navigationState?.remainingDistance;
-
-        _routeDurationSeconds = navigationState?.remainingDuration;
-
-        _steps = List<NavigationStep>.from(navigationState?.steps ?? []);
+        final stepIndex = navigationState?.currentStepIndex ?? 0;
 
         _currentStep = _steps.isEmpty
             ? 0
-            : (navigationState?.currentStepIndex ?? 0)
-                  .clamp(0, _steps.length - 1)
-                  .toInt();
+            : stepIndex.clamp(0, _steps.length - 1);
 
         _distanceToNextTurn = navigationState?.distanceToNextStep ?? 0;
 
-        _routeReceived = route.isNotEmpty;
+        _routeReceived = displayedRoute.isNotEmpty;
       });
+
+      _lastNavigationRemainingRoute = List<LatLng>.of(route);
+
+      _lastNavigationCompletedRoute = List<LatLng>.of(completedRoute);
 
       _lastBuiltDestinationKey = destinationKey;
 
-      if (route.length > 1) {
+      _lastCameraFollowPosition = null;
+
+      if (displayedRoute.length > 1) {
         _animatedMapController.animatedFitCamera(
           cameraFit: CameraFit.bounds(
-            bounds: LatLngBounds.fromPoints(route),
+            bounds: LatLngBounds.fromPoints(displayedRoute),
             padding: const EdgeInsets.all(70),
           ),
         );
@@ -372,11 +574,18 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
         _animatedMapController.animateTo(dest: destination, zoom: 15);
       }
 
-      if (startNavigationAfterRoute) {
+      if (startNavigationAfterRoute &&
+          !_hasReachedDestination &&
+          mounted &&
+          requestId == _rideRouteRequestId) {
         await _startNavigationOnly();
       }
-    } catch (_) {
-      if (!mounted) {
+    } catch (error, stackTrace) {
+      debugPrint('[OpenTrail] Failed to build ride route: $error');
+
+      debugPrintStack(stackTrace: stackTrace);
+
+      if (!mounted || requestId != _rideRouteRequestId) {
         return;
       }
 
@@ -386,7 +595,9 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
         _routeReceived = false;
       });
     } finally {
-      _isBuildingRideRoute = false;
+      if (requestId == _rideRouteRequestId) {
+        _isBuildingRideRoute = false;
+      }
     }
   }
 
@@ -408,7 +619,13 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
       return;
     }
 
+    if (!position.latitude.isFinite || !position.longitude.isFinite) {
+      return;
+    }
+
     final start = LatLng(position.latitude, position.longitude);
+
+    final requestId = ++_meetingRouteRequestId;
 
     _isBuildingMeetingPointRoute = true;
 
@@ -418,15 +635,11 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
         end: meetingPoint,
       );
 
-      if (!mounted) {
+      if (!mounted || requestId != _meetingRouteRequestId) {
         return;
       }
 
-      final geometry = List<LatLng>.from(route.geometry);
-
-      geometry.removeWhere(
-        (point) => !point.latitude.isFinite || !point.longitude.isFinite,
-      );
+      final geometry = _cleanRoute(route.geometry);
 
       if (geometry.isEmpty) {
         setState(() {
@@ -438,9 +651,14 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
 
       setState(() {
         _meetingPointRoute = geometry;
+        _lastMeetingRouteStart = start;
       });
-    } catch (_) {
-      if (!mounted) {
+    } catch (error, stackTrace) {
+      debugPrint('[OpenTrail] Meeting point route failed: $error');
+
+      debugPrintStack(stackTrace: stackTrace);
+
+      if (!mounted || requestId != _meetingRouteRequestId) {
         return;
       }
 
@@ -448,29 +666,49 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
         _meetingPointRoute = [];
       });
     } finally {
-      _isBuildingMeetingPointRoute = false;
+      if (requestId == _meetingRouteRequestId) {
+        _isBuildingMeetingPointRoute = false;
+      }
     }
   }
 
-  Future<void> _startNavigationOnly() async {
-    if (_searchedLocation == null || _currentPosition == null) {
-      return;
+  Future<bool> _startNavigationOnly() async {
+    final position = _currentPosition;
+    final destination = _searchedLocation;
+
+    if (position == null || destination == null) {
+      return false;
+    }
+
+    if (_hasReachedDestination) {
+      return false;
+    }
+
+    if (_currentRide?.status == RideStatus.ended) {
+      return false;
+    }
+
+    if (!position.latitude.isFinite || !position.longitude.isFinite) {
+      return false;
     }
 
     _arrivalHandled = false;
-
-    await _positionSubscription?.cancel();
-
-    _positionSubscription = null;
+    _lastCameraFollowPosition = null;
 
     try {
       await _navigationService.startNavigation(
-        start: LatLng(_currentPosition!.latitude, _currentPosition!.longitude),
-        destination: _searchedLocation!,
+        start: LatLng(position.latitude, position.longitude),
+        destination: destination,
       );
-    } catch (_) {
+
+      return true;
+    } catch (error, stackTrace) {
+      debugPrint('[OpenTrail] Failed to start navigation: $error');
+
+      debugPrintStack(stackTrace: stackTrace);
+
       if (!mounted) {
-        return;
+        return false;
       }
 
       setState(() {
@@ -478,60 +716,116 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
       });
 
       _startGeneralPositionStream();
+
+      return false;
     }
   }
 
   Future<void> startNavigation() async {
+    if (_hasReachedDestination) {
+      if (!mounted) {
+        return;
+      }
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'You have reached the destination. '
+            'End the ride to finish.',
+          ),
+        ),
+      );
+
+      return;
+    }
+
+    if (_currentRide?.status == RideStatus.ended) {
+      return;
+    }
+
     if (_searchedLocation == null || _currentPosition == null) {
       if (!mounted) {
         return;
       }
 
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("Please select a destination first.")),
+        const SnackBar(content: Text('Please select a destination first.')),
       );
 
       return;
     }
 
-    if (_isCommunityRide) {
-      if (!_isLeader) {
-        if (!mounted) {
-          return;
-        }
-
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              "Waiting for the ride leader to start the expedition.",
-            ),
-          ),
-        );
-
+    if (_isCommunityRide && !_isLeader) {
+      if (!mounted) {
         return;
       }
 
-      _arrivalHandled = false;
-
-      if (widget.rideDocumentId != null) {
-        await _rideService.startRideNavigation(widget.rideDocumentId!);
-      }
-
-      await _startNavigationOnly();
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Waiting for the ride leader to start '
+            'the expedition.',
+          ),
+        ),
+      );
 
       return;
     }
 
     _arrivalHandled = false;
 
-    await _startNavigationOnly();
+    final started = await _startNavigationOnly();
+
+    if (!started) {
+      return;
+    }
+
+    await WakelockPlus.enable();
+
+    if (_isLeader && widget.rideDocumentId != null) {
+      try {
+        await _rideService.startRideNavigation(widget.rideDocumentId!);
+      } catch (error) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Could not start ride navigation: $error')),
+          );
+        }
+
+        await _navigationService.stopNavigation();
+
+        if (!mounted) {
+          return;
+        }
+
+        setState(() {
+          _isNavigating = false;
+        });
+
+        _startGeneralPositionStream();
+      }
+    }
   }
 
   Future<void> stopNavigation() async {
+    if (_hasReachedDestination) {
+      return;
+    }
+
     await _navigationService.stopNavigation();
 
+    await WakelockPlus.disable();
+
     if (widget.rideDocumentId != null && _isLeader) {
-      await _rideService.stopRideNavigation(widget.rideDocumentId!);
+      try {
+        await _rideService.stopRideNavigation(widget.rideDocumentId!);
+      } catch (error) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Could not stop ride navigation: $error')),
+          );
+        }
+      }
     }
 
     if (!mounted) {
@@ -540,15 +834,12 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
 
     setState(() {
       _isNavigating = false;
+      _hasReachedDestination = false;
     });
 
+    _lastCameraFollowPosition = null;
+
     _startGeneralPositionStream();
-
-    if (_searchedLocation != null) {
-      _lastBuiltDestinationKey = null;
-
-      unawaited(_buildRideRoute());
-    }
   }
 
   void _handleNavigationStateChanged() {
@@ -561,19 +852,91 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
     final previousStep = _currentStep;
     final wasNavigating = _isNavigating;
 
+    if (navState.arrived && !_arrivalHandled) {
+      _arrivalHandled = true;
+
+      final finalRawRoute = _cleanRoute(navState.remainingRoute);
+
+      final finalRoute = _anchorRouteToCurrentPosition(finalRawRoute);
+
+      final finalCompletedRoute = _cleanRoute(navState.completedRoute);
+
+      _lastNavigationRemainingRoute = List<LatLng>.of(finalRawRoute);
+
+      _lastNavigationCompletedRoute = List<LatLng>.of(finalCompletedRoute);
+
+      setState(() {
+        _remainingRoute = finalRoute;
+        _completedRoute = finalCompletedRoute;
+
+        _remainingDistanceMeters = navState.remainingDistance;
+
+        _remainingDurationSeconds = navState.remainingDuration;
+
+        _routeDistanceMeters = navState.remainingDistance;
+
+        _routeDurationSeconds = navState.remainingDuration;
+
+        _steps = List<NavigationStep>.of(navState.steps);
+
+        final stepIndex = navState.currentStepIndex;
+
+        _currentStep = _steps.isEmpty
+            ? 0
+            : stepIndex.clamp(0, _steps.length - 1);
+
+        _distanceToNextTurn = navState.distanceToNextStep;
+
+        _isNavigating = false;
+        _hasReachedDestination = true;
+      });
+
+      unawaited(_handleArrival());
+
+      return;
+    }
+
+    if (_currentPosition != null &&
+        navState.navigating &&
+        !_hasReachedDestination) {
+      _followNavigationCamera(
+        LatLng(_currentPosition!.latitude, _currentPosition!.longitude),
+      );
+    }
+
+    final newRawRemainingRoute = _cleanRoute(navState.remainingRoute);
+
+    final newRawCompletedRoute = _cleanRoute(navState.completedRoute);
+
+    final routeChanged = !_sameRoute(
+      _lastNavigationRemainingRoute,
+      newRawRemainingRoute,
+    );
+
+    final completedRouteChanged = !_sameRoute(
+      _lastNavigationCompletedRoute,
+      newRawCompletedRoute,
+    );
+
+    final stepChanged = previousStep != navState.currentStepIndex;
+
+    if (routeChanged) {
+      final displayedRoute = _anchorRouteToCurrentPosition(
+        newRawRemainingRoute,
+      );
+
+      _remainingRoute = displayedRoute;
+
+      _lastNavigationRemainingRoute = List<LatLng>.of(newRawRemainingRoute);
+    }
+
+    if (completedRouteChanged) {
+      _completedRoute = List<LatLng>.of(newRawCompletedRoute);
+
+      _lastNavigationCompletedRoute = List<LatLng>.of(newRawCompletedRoute);
+    }
+
     setState(() {
-      if (navState.currentPosition != null) {
-        _currentPosition = navState.currentPosition;
-      }
-
-      // if (navState.destination != null) {
-      //   _searchedLocation = navState.destination;
-      // }
-
-      _remainingRoute = List.of(navState.remainingRoute);
-
-      _completedRoute = List.of(navState.completedRoute);
-
       _remainingDistanceMeters = navState.remainingDistance;
 
       _remainingDurationSeconds = navState.remainingDuration;
@@ -588,62 +951,200 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
         _routeReceived = true;
       }
 
-      _steps = List.of(navState.steps);
+      _steps = List<NavigationStep>.of(navState.steps);
 
-      _currentStep = _steps.isEmpty
-          ? 0
-          : navState.currentStepIndex.clamp(0, _steps.length - 1).toInt();
+      final stepIndex = navState.currentStepIndex;
+
+      _currentStep = _steps.isEmpty ? 0 : stepIndex.clamp(0, _steps.length - 1);
 
       _distanceToNextTurn = navState.distanceToNextStep;
     });
 
-    if (navState.navigating) {
-      _animatedMapController.animateTo(
-        dest: navState.snappedLocation,
-        zoom: 18,
-      );
-
-      final gpsPosition = navState.currentPosition;
-
-      if (gpsPosition != null) {
-        unawaited(_maybePushLocation(gpsPosition));
-      }
-
+    if (navState.navigating && !_hasReachedDestination) {
       _scheduleLeaderRouteRefresh();
     }
 
     if (navState.navigating &&
-        (previousStep != _currentStep ||
+        !_hasReachedDestination &&
+        (stepChanged ||
             (!wasNavigating && navState.steps.isNotEmpty) ||
             (_distanceToNextTurn < 200 && !_showTurnBanner))) {
       _showNavigationBanner();
     }
-
-    if (navState.arrived && !_arrivalHandled) {
-      _arrivalHandled = true;
-
-      unawaited(_handleArrival());
-    }
   }
 
   Future<void> _handleArrival() async {
-    if (widget.rideDocumentId != null && _isLeader) {
-      await _rideService.stopRideNavigation(widget.rideDocumentId!);
-    }
+    final rideId = widget.rideDocumentId;
 
-    _startGeneralPositionStream();
+    final uid = FirebaseAuth.instance.currentUser?.uid;
 
-    if (!mounted) {
+    final finalPosition = _currentPosition;
+
+    if (rideId == null) {
+      if (!mounted) {
+        return;
+      }
+
+      setState(() {
+        _isNavigating = false;
+        _hasReachedDestination = true;
+      });
+
+      _startGeneralPositionStream();
+
       return;
     }
 
-    setState(() {
-      _isNavigating = false;
-    });
+    try {
+      if (finalPosition != null && uid != null && _isLeader) {
+        try {
+          await _liveLocationService.recordRideLocation(
+            rideId: rideId,
+            uid: uid,
+            position: finalPosition,
+          );
+        } catch (error, stackTrace) {
+          debugPrint(
+            '[OpenTrail] Failed to record final GPS point: '
+            '$error',
+          );
 
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text("You've arrived")));
+          debugPrintStack(stackTrace: stackTrace);
+        }
+      }
+
+      await _navigationService.stopNavigation();
+
+      if (_isLeader) {
+        try {
+          await _rideService.stopRideNavigation(rideId);
+        } catch (error, stackTrace) {
+          debugPrint(
+            '[OpenTrail] Failed to update ride navigation state: '
+            '$error',
+          );
+
+          debugPrintStack(stackTrace: stackTrace);
+        }
+      }
+
+      if (!mounted) {
+        return;
+      }
+
+      setState(() {
+        _isNavigating = false;
+        _hasReachedDestination = true;
+      });
+
+      _lastCameraFollowPosition = null;
+
+      _startGeneralPositionStream();
+    } catch (error, stackTrace) {
+      debugPrint('[OpenTrail] Failed while handling arrival: $error');
+
+      debugPrintStack(stackTrace: stackTrace);
+
+      _startGeneralPositionStream();
+
+      if (!mounted) {
+        return;
+      }
+
+      setState(() {
+        _isNavigating = false;
+        _hasReachedDestination = true;
+      });
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Destination reached. '
+            'You can end the ride.',
+          ),
+          duration: Duration(seconds: 4),
+        ),
+      );
+    }
+  }
+
+  Future<void> _endRide() async {
+    final rideId = widget.rideDocumentId;
+
+    if (rideId == null) {
+      return;
+    }
+
+    if (!_isLeader) {
+      return;
+    }
+
+    if (_currentRide?.status != RideStatus.active) {
+      return;
+    }
+
+    try {
+      await HapticFeedback.mediumImpact();
+
+      await _rideService.endRide(rideId);
+
+      if (!mounted) {
+        return;
+      }
+
+      setState(() {
+        _currentRide = _currentRide!.copyWith(
+          status: RideStatus.ended,
+          isNavigating: false,
+        );
+
+        _isNavigating = false;
+        _hasReachedDestination = false;
+
+        _remainingRoute = [];
+        _completedRoute = [];
+
+        _remainingDistanceMeters = null;
+        _remainingDurationSeconds = null;
+
+        _routeDistanceMeters = null;
+        _routeDurationSeconds = null;
+
+        _steps = [];
+        _currentStep = 0;
+        _distanceToNextTurn = 0;
+
+        _routeReceived = false;
+
+        _lastBuiltDestinationKey = null;
+
+        _lastNavigationRemainingRoute = [];
+        _lastNavigationCompletedRoute = [];
+      });
+
+      _resetMapFollowState();
+
+      _startGeneralPositionStream();
+
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Ride completed')));
+    } catch (error, stackTrace) {
+      debugPrint('[OpenTrail] Failed to end ride: $error');
+
+      debugPrintStack(stackTrace: stackTrace);
+
+      if (!mounted) {
+        return;
+      }
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Could not end ride: $error'),
+          duration: const Duration(seconds: 5),
+        ),
+      );
+    }
   }
 
   void _showNavigationBanner() {
@@ -668,6 +1169,8 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
     });
   }
 
+  int _rideListenerRequestId = 0;
+
   void _listenToRide() {
     if (widget.rideDocumentId == null) {
       return;
@@ -680,22 +1183,50 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
         return;
       }
 
+      final requestId = ++_rideListenerRequestId;
+
       final previousRide = _currentRide;
 
       final wasRemoteNavigating = previousRide?.isNavigating == true;
 
-      setState(() {
-        _currentRide = ride;
-        _applyRideData(ride);
-      });
+      _applyRideData(ride);
+
+      if (!mounted || requestId != _rideListenerRequestId) {
+        return;
+      }
+
+      setState(() {});
+
+      if (ride.status == RideStatus.ended) {
+        if (_isNavigating) {
+          await _navigationService.stopNavigation();
+        }
+
+        if (!mounted || requestId != _rideListenerRequestId) {
+          return;
+        }
+
+        _arrivalHandled = true;
+
+        _clearRideRouteState(clearDestinationKey: true);
+
+        setState(() {
+          _isNavigating = false;
+          _hasReachedDestination = false;
+        });
+
+        _resetMapFollowState();
+
+        _startGeneralPositionStream();
+
+        return;
+      }
 
       if (ride.isCommunityRide &&
           ride.meetingPointLatitude != null &&
           ride.meetingPointLongitude != null &&
           _currentPosition != null &&
           !_isNavigating) {
-        _lastMeetingRouteStart = null;
-
         unawaited(_buildMeetingPointRoute());
       }
 
@@ -708,22 +1239,39 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
         return;
       }
 
-      if (!_isNavigating) {
-        await _buildRideRoute(startNavigationAfterRoute: false);
-      }
-
       if (ride.isNavigating) {
-        if (!_isNavigating) {
-          await _buildRideRoute(startNavigationAfterRoute: true);
+        if (!_isNavigating && !_hasReachedDestination) {
+          final destinationKey =
+              '${ride.destinationLatitude},'
+              '${ride.destinationLongitude}';
+
+          final hasMatchingRoute =
+              _routeReceived &&
+              _remainingRoute.isNotEmpty &&
+              _lastBuiltDestinationKey == destinationKey;
+
+          if (hasMatchingRoute) {
+            await _startNavigationOnly();
+          } else {
+            await _buildRideRoute(startNavigationAfterRoute: true);
+          }
         }
 
         return;
       }
 
+      if (ride.status == RideStatus.active &&
+          !ride.isNavigating &&
+          !_isNavigating &&
+          !_hasReachedDestination &&
+          !_routeReceived) {
+        await _buildRideRoute(startNavigationAfterRoute: false);
+      }
+
       if (!ride.isNavigating && (wasRemoteNavigating || _isNavigating)) {
         await _navigationService.stopNavigation();
 
-        if (!mounted) {
+        if (!mounted || requestId != _rideListenerRequestId) {
           return;
         }
 
@@ -731,11 +1279,9 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
           _isNavigating = false;
         });
 
+        _lastCameraFollowPosition = null;
+
         _startGeneralPositionStream();
-
-        _lastBuiltDestinationKey = null;
-
-        unawaited(_buildRideRoute());
       }
     });
   }
@@ -781,11 +1327,19 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
     try {
       final position = await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.high,
+          accuracy: LocationAccuracy.bestForNavigation,
         ),
       );
 
       if (!mounted) {
+        return;
+      }
+
+      if (!position.latitude.isFinite || !position.longitude.isFinite) {
+        setState(() {
+          _isLoadingLocation = false;
+        });
+
         return;
       }
 
@@ -798,14 +1352,19 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
         );
       }
 
+      if (!mounted) {
+        return;
+      }
+
       setState(() {
         _currentPosition = position;
+
+        _lastRenderedPosition = LatLng(position.latitude, position.longitude);
+
         _isLoadingLocation = false;
       });
 
       if (_meetingPoint != null) {
-        _lastMeetingRouteStart = LatLng(position.latitude, position.longitude);
-
         unawaited(_buildMeetingPointRoute());
       }
 
@@ -824,22 +1383,38 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
 
       _startGeneralPositionStream();
 
-      if (_searchedLocation != null) {
-        _lastBuiltDestinationKey = null;
+      if (_searchedLocation != null &&
+          _currentRide?.status == RideStatus.active &&
+          !_hasReachedDestination) {
+        final rideIsNavigating = _currentRide?.isNavigating == true;
 
-        await _buildRideRoute(
-          startNavigationAfterRoute: _currentRide?.isNavigating == true,
-        );
-      }
+        if (rideIsNavigating) {
+          final destinationKey =
+              '${_currentRide!.destinationLatitude},'
+              '${_currentRide!.destinationLongitude}';
 
-      if (_resumeNavigationAfterLocation && _searchedLocation != null) {
-        _resumeNavigationAfterLocation = false;
+          final hasMatchingRoute =
+              _routeReceived &&
+              _remainingRoute.isNotEmpty &&
+              _lastBuiltDestinationKey == destinationKey;
 
-        if (!_isCommunityRide || _isLeader) {
-          await startNavigation();
+          if (hasMatchingRoute) {
+            await _startNavigationOnly();
+          } else {
+            await _buildRideRoute(startNavigationAfterRoute: true);
+          }
+        } else if (!_routeReceived || _remainingRoute.isEmpty) {
+          await _buildRideRoute(startNavigationAfterRoute: false);
         }
       }
-    } catch (_) {
+    } catch (error, stackTrace) {
+      debugPrint(
+        '[OpenTrail] Location initialization failed: '
+        '$error',
+      );
+
+      debugPrintStack(stackTrace: stackTrace);
+
       if (mounted) {
         setState(() {
           _isLoadingLocation = false;
@@ -857,52 +1432,94 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
             accuracy: LocationAccuracy.bestForNavigation,
             distanceFilter: 3,
           ),
-        ).listen((position) {
-          if (!mounted) {
-            return;
-          }
-
-          setState(() {
-            _currentPosition = position;
-          });
-
-          unawaited(_maybePushLocation(position));
-
-          _scheduleLeaderRouteRefresh();
-
-          if (_meetingPoint != null && !_isNavigating) {
-            final current = LatLng(position.latitude, position.longitude);
-
-            final shouldRefresh =
-                _lastMeetingRouteStart == null ||
-                const Distance().as(
-                      LengthUnit.Meter,
-                      current,
-                      _lastMeetingRouteStart!,
-                    ) >
-                    _meetingPointRouteRefreshDistanceMeters;
-
-            if (shouldRefresh) {
-              _lastMeetingRouteStart = current;
-
-              unawaited(_buildMeetingPointRoute());
+        ).listen(
+          (position) {
+            if (!mounted) {
+              return;
             }
-          }
 
-          if (_searchedLocation != null &&
-              !_routeReceived &&
-              !_isBuildingRideRoute) {
-            unawaited(
-              _buildRideRoute(
-                startNavigationAfterRoute: _currentRide?.isNavigating == true,
-              ),
-            );
-          }
-        });
+            if (!position.latitude.isFinite ||
+                !position.longitude.isFinite ||
+                !position.speed.isFinite) {
+              return;
+            }
+
+            if (position.latitude < -90 ||
+                position.latitude > 90 ||
+                position.longitude < -180 ||
+                position.longitude > 180) {
+              return;
+            }
+
+            _updateVisiblePosition(position);
+
+            if (_currentRide?.status == RideStatus.active) {
+              unawaited(_maybePushLocation(position));
+            }
+
+            _scheduleLeaderRouteRefresh();
+
+            if (_meetingPoint != null && !_isNavigating) {
+              final current = LatLng(position.latitude, position.longitude);
+
+              final shouldRefresh =
+                  _lastMeetingRouteStart == null ||
+                  const Distance().as(
+                        LengthUnit.Meter,
+                        current,
+                        _lastMeetingRouteStart!,
+                      ) >
+                      _meetingPointRouteRefreshDistanceMeters;
+
+              if (shouldRefresh && !_isBuildingMeetingPointRoute) {
+                unawaited(_buildMeetingPointRoute());
+              }
+            }
+
+            if (_searchedLocation != null &&
+                !_routeReceived &&
+                !_isBuildingRideRoute &&
+                _currentRide?.status == RideStatus.active &&
+                _currentRide?.isNavigating != true &&
+                !_hasReachedDestination) {
+              unawaited(_buildRideRoute(startNavigationAfterRoute: false));
+            }
+          },
+          onError: (error, stackTrace) {
+            debugPrint('[OpenTrail] Position stream error: $error');
+
+            debugPrintStack(stackTrace: stackTrace);
+          },
+        );
   }
 
   Future<void> _maybePushLocation(Position position) async {
-    if (widget.rideDocumentId == null) {
+    final rideId = widget.rideDocumentId;
+
+    if (rideId == null) {
+      return;
+    }
+
+    if (_currentRide?.status != RideStatus.active) {
+      return;
+    }
+
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+
+    if (uid == null) {
+      return;
+    }
+
+    if (!position.latitude.isFinite ||
+        !position.longitude.isFinite ||
+        !position.speed.isFinite) {
+      return;
+    }
+
+    if (position.latitude < -90 ||
+        position.latitude > 90 ||
+        position.longitude < -180 ||
+        position.longitude > 180) {
       return;
     }
 
@@ -912,42 +1529,55 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
 
     final elapsedEnough =
         _lastLocationPushAt == null ||
-        now.difference(_lastLocationPushAt!) > _locationPushInterval;
+        now.difference(_lastLocationPushAt!) >= _locationPushInterval;
 
     final movedEnough =
         _lastPushedLatLng == null ||
-        const Distance().as(LengthUnit.Meter, current, _lastPushedLatLng!) >
+        const Distance().as(LengthUnit.Meter, current, _lastPushedLatLng!) >=
             _locationPushMinDistanceMeters;
 
     if (!elapsedEnough && !movedEnough) {
       return;
     }
 
-    _lastLocationPushAt = now;
-    _lastPushedLatLng = current;
-
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-
-    if (uid == null) {
-      return;
-    }
-
     try {
       await _liveLocationService.updateLocation(
-        rideId: widget.rideDocumentId!,
+        rideId: rideId,
         uid: uid,
         displayName: _cachedUserName,
-        role: _isLeader ? "leader" : "member",
+        role: _isLeader ? 'leader' : 'member',
         position: position,
       );
-    } catch (_) {}
+
+      if (_isLeader &&
+          _currentRide?.status == RideStatus.active &&
+          _isNavigating) {
+        await _liveLocationService.recordRideLocation(
+          rideId: rideId,
+          uid: uid,
+          position: position,
+        );
+      }
+
+      _lastLocationPushAt = now;
+      _lastPushedLatLng = current;
+    } catch (error, stackTrace) {
+      debugPrint(
+        '[OpenTrail] Location telemetry write failed: '
+        '$error',
+      );
+
+      debugPrintStack(stackTrace: stackTrace);
+    }
   }
 
   Future<void> _performSearch(String query) async {
     _searchDebounce?.cancel();
 
+    final requestId = ++_searchRequestId;
+
     if (query.trim().isEmpty) {
-      if (!mounted) {
+      if (!mounted || requestId != _searchRequestId) {
         return;
       }
 
@@ -960,7 +1590,7 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
     }
 
     _searchDebounce = Timer(const Duration(milliseconds: 350), () async {
-      if (!mounted) {
+      if (!mounted || requestId != _searchRequestId) {
         return;
       }
 
@@ -968,24 +1598,54 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
         _isSearching = true;
       });
 
-      final results = await _locationSearchService.searchPlaces(
-        query,
-        latitude: _currentPosition?.latitude,
-        longitude: _currentPosition?.longitude,
-      );
+      try {
+        final results = await _locationSearchService.searchPlaces(
+          query,
+          latitude: _currentPosition?.latitude,
+          longitude: _currentPosition?.longitude,
+        );
 
+        if (!mounted || requestId != _searchRequestId) {
+          return;
+        }
+
+        setState(() {
+          _searchResults = results;
+          _isSearching = false;
+        });
+      } catch (error) {
+        debugPrint('[OpenTrail] Destination search failed: $error');
+
+        if (!mounted || requestId != _searchRequestId) {
+          return;
+        }
+
+        setState(() {
+          _searchResults = [];
+          _isSearching = false;
+        });
+      }
+    });
+  }
+
+  Future<void> _onLocationSelected(LatLng destination, String label) async {
+    if (_hasReachedDestination) {
       if (!mounted) {
         return;
       }
 
-      setState(() {
-        _searchResults = results;
-        _isSearching = false;
-      });
-    });
-  }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'End the current ride before '
+            'changing the destination.',
+          ),
+        ),
+      );
 
-  void _onLocationSelected(LatLng destination, String label) async {
+      return;
+    }
+
     if (!_isLeader && _isCommunityRide) {
       if (!mounted) {
         return;
@@ -994,7 +1654,8 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
-            "Only the ride leader can change the expedition destination.",
+            'Only the ride leader can change '
+            'the expedition destination.',
           ),
         ),
       );
@@ -1002,29 +1663,32 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
       return;
     }
 
-    if (_currentPosition == null) {
+    final position = _currentPosition;
+
+    if (position == null) {
       return;
     }
 
-    if (_showSearch) {
-      _closeSearch();
+    if (!position.latitude.isFinite || !position.longitude.isFinite) {
+      return;
     }
+
+    final shouldResumeNavigation =
+        _isNavigating || (_currentRide?.isNavigating == true && _isLeader);
+
+    final requestId = ++_destinationChangeRequestId;
+
+    _closeSearch();
 
     try {
       await _navigationService.previewRoute(
-        start: LatLng(_currentPosition!.latitude, _currentPosition!.longitude),
+        start: LatLng(position.latitude, position.longitude),
         destination: destination,
       );
 
-      if (!mounted) {
+      if (!mounted || requestId != _destinationChangeRequestId) {
         return;
       }
-
-      setState(() {
-        _searchedLocation = destination;
-        _searchedLocationLabel = label;
-        _searchResults = [];
-      });
 
       if (widget.rideDocumentId != null) {
         await _rideService.updateDestination(
@@ -1035,26 +1699,51 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
         );
       }
 
-      final navigationState = _navigationService.state;
-
-      final route = List<LatLng>.from(navigationState?.remainingRoute ?? []);
-
-      route.removeWhere(
-        (point) => !point.latitude.isFinite || !point.longitude.isFinite,
-      );
-
-      if (route.isEmpty) {
-        route.add(destination);
+      if (!mounted || requestId != _destinationChangeRequestId) {
+        return;
       }
 
-      if (!mounted) {
+      final navigationState = _navigationService.state;
+
+      var rawRoute = _cleanRoute(navigationState?.remainingRoute ?? const []);
+
+      if (rawRoute.isEmpty) {
+        rawRoute = [destination];
+      } else {
+        final lastPoint = rawRoute.last;
+
+        final distance = const Distance().as(
+          LengthUnit.Meter,
+          lastPoint,
+          destination,
+        );
+
+        if (distance > 5) {
+          rawRoute.add(destination);
+        }
+      }
+
+      final completedRoute = _cleanRoute(
+        navigationState?.completedRoute ?? const [],
+      );
+
+      final displayedRoute = _anchorRouteToCurrentPosition(rawRoute);
+
+      if (!mounted || requestId != _destinationChangeRequestId) {
         return;
       }
 
       setState(() {
-        _remainingRoute = route;
+        _searchedLocation = destination;
+        _searchedLocationLabel = label;
 
-        _completedRoute = List.of(navigationState?.completedRoute ?? []);
+        _searchResults = [];
+
+        _hasReachedDestination = false;
+        _arrivalHandled = false;
+
+        _remainingRoute = displayedRoute;
+        _completedRoute = completedRoute;
 
         _remainingDistanceMeters = navigationState?.remainingDistance;
 
@@ -1064,30 +1753,72 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
 
         _routeDurationSeconds = navigationState?.remainingDuration;
 
-        _routeReceived = route.isNotEmpty;
+        _steps = List<NavigationStep>.from(navigationState?.steps ?? const []);
+
+        final stepIndex = navigationState?.currentStepIndex ?? 0;
+
+        _currentStep = _steps.isEmpty
+            ? 0
+            : stepIndex.clamp(0, _steps.length - 1);
+
+        _distanceToNextTurn = navigationState?.distanceToNextStep ?? 0;
+
+        _routeReceived = displayedRoute.isNotEmpty;
       });
 
-      _lastBuiltDestinationKey =
-          "${destination.latitude},${destination.longitude}";
+      _lastNavigationRemainingRoute = List<LatLng>.of(rawRoute);
 
-      if (route.length > 1) {
+      _lastNavigationCompletedRoute = List<LatLng>.of(completedRoute);
+
+      _lastBuiltDestinationKey =
+          '${destination.latitude},'
+          '${destination.longitude}';
+
+      _lastCameraFollowPosition = null;
+
+      if (displayedRoute.length > 1) {
         _animatedMapController.animatedFitCamera(
           cameraFit: CameraFit.bounds(
-            bounds: LatLngBounds.fromPoints(route),
+            bounds: LatLngBounds.fromPoints(displayedRoute),
             padding: const EdgeInsets.all(60),
           ),
         );
       } else {
         _animatedMapController.animateTo(dest: destination, zoom: 16);
       }
-    } catch (_) {
-      if (!mounted) {
+
+      if (shouldResumeNavigation &&
+          !_hasReachedDestination &&
+          mounted &&
+          requestId == _destinationChangeRequestId) {
+        final started = await _startNavigationOnly();
+
+        if (started &&
+            _isLeader &&
+            widget.rideDocumentId != null &&
+            _currentRide?.isNavigating != true) {
+          try {
+            await _rideService.startRideNavigation(widget.rideDocumentId!);
+          } catch (error) {
+            debugPrint(
+              '[OpenTrail] Failed to sync navigation after '
+              'destination change: $error',
+            );
+          }
+        }
+      }
+    } catch (error, stackTrace) {
+      debugPrint('[OpenTrail] Unable to build route: $error');
+
+      debugPrintStack(stackTrace: stackTrace);
+
+      if (!mounted || requestId != _destinationChangeRequestId) {
         return;
       }
 
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(const SnackBar(content: Text("Unable to build route.")));
+      ).showSnackBar(const SnackBar(content: Text('Unable to build route.')));
     }
   }
 
@@ -1095,6 +1826,12 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
     FocusManager.instance.primaryFocus?.unfocus();
 
     _searchDebounce?.cancel();
+
+    ++_searchRequestId;
+
+    if (!mounted) {
+      return;
+    }
 
     setState(() {
       _showSearch = false;
@@ -1110,10 +1847,12 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
   }
 
   Future<void> _performWaypointSearch(String query) async {
-    _searchDebounce?.cancel();
+    _waypointSearchDebounce?.cancel();
+
+    final requestId = ++_waypointSearchRequestId;
 
     if (query.trim().isEmpty) {
-      if (!mounted) {
+      if (!mounted || requestId != _waypointSearchRequestId) {
         return;
       }
 
@@ -1125,36 +1864,54 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
       return;
     }
 
-    _searchDebounce = Timer(const Duration(milliseconds: 350), () async {
-      if (!mounted) {
-        return;
-      }
+    _waypointSearchDebounce = Timer(
+      const Duration(milliseconds: 350),
+      () async {
+        if (!mounted || requestId != _waypointSearchRequestId) {
+          return;
+        }
 
-      setState(() {
-        _isWaypointSearching = true;
-      });
+        setState(() {
+          _isWaypointSearching = true;
+        });
 
-      final results = await _locationSearchService.searchPlaces(
-        query,
-        latitude: _currentPosition?.latitude,
-        longitude: _currentPosition?.longitude,
-      );
+        try {
+          final results = await _locationSearchService.searchPlaces(
+            query,
+            latitude: _currentPosition?.latitude,
+            longitude: _currentPosition?.longitude,
+          );
 
-      if (!mounted) {
-        return;
-      }
+          if (!mounted || requestId != _waypointSearchRequestId) {
+            return;
+          }
 
-      setState(() {
-        _waypointSearchResults = results;
-        _isWaypointSearching = false;
-      });
-    });
+          setState(() {
+            _waypointSearchResults = results;
+            _isWaypointSearching = false;
+          });
+        } catch (error) {
+          debugPrint('[OpenTrail] Waypoint search failed: $error');
+
+          if (!mounted || requestId != _waypointSearchRequestId) {
+            return;
+          }
+
+          setState(() {
+            _waypointSearchResults = [];
+            _isWaypointSearching = false;
+          });
+        }
+      },
+    );
   }
 
   void _closeWaypointSearch() {
     FocusManager.instance.primaryFocus?.unfocus();
 
-    _searchDebounce?.cancel();
+    _waypointSearchDebounce?.cancel();
+
+    ++_waypointSearchRequestId;
 
     _waypointSearchController.clear();
 
@@ -1165,7 +1922,7 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
     setState(() {
       _showWaypointSearch = false;
       _waypointSearchQuery = "";
-      _waypointSearchResults.clear();
+      _waypointSearchResults = [];
       _isWaypointSearching = false;
     });
   }
@@ -1180,7 +1937,24 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
 
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text("Only the ride leader can add waypoints."),
+          content: Text('Only the ride leader can add waypoints.'),
+        ),
+      );
+
+      return;
+    }
+
+    if (_hasReachedDestination) {
+      if (!mounted) {
+        return;
+      }
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'End the ride before modifying '
+            'the itinerary.',
+          ),
         ),
       );
 
@@ -1260,7 +2034,8 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
         return CupertinoAlertDialog(
           title: const Text("Delete waypoint?"),
           content: Text(
-            "${waypoint.title} will be removed from this ride itinerary.",
+            "${waypoint.title} will be removed "
+            "from this ride itinerary.",
           ),
           actions: [
             CupertinoDialogAction(
@@ -1286,14 +2061,14 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
         rideId: widget.rideDocumentId!,
         waypointId: waypoint.id,
       );
-    } catch (e) {
+    } catch (error) {
       if (!mounted) {
         return;
       }
 
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(SnackBar(content: Text(e.toString())));
+      ).showSnackBar(SnackBar(content: Text(error.toString())));
     }
   }
 
@@ -1313,14 +2088,14 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
         waypointId: waypoint.id,
         completed: completed,
       );
-    } catch (e) {
+    } catch (error) {
       if (!mounted) {
         return;
       }
 
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(SnackBar(content: Text(e.toString())));
+      ).showSnackBar(SnackBar(content: Text(error.toString())));
     }
   }
 
@@ -1362,7 +2137,7 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
         _allRiders = riders;
 
         _otherRiders = riders
-            .where((r) => r.userId != selfId && r.hasLocation)
+            .where((rider) => rider.userId != selfId && rider.hasLocation)
             .toList();
       });
 
@@ -1472,7 +2247,6 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
 
   void _clearLeaderRouteEndpoints() {
     _lastLeaderRouteLeader = null;
-
     _lastLeaderRouteTargets.clear();
   }
 
@@ -1496,14 +2270,13 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
     _leaderRouteRefreshTimer = Timer(delay, () {
       _leaderRouteRefreshTimer = null;
 
-      _loadAllLeaderRoutes();
+      unawaited(_loadAllLeaderRoutes());
     });
   }
 
   Future<void> _loadAllLeaderRoutes() async {
     if (_isLoadingLeaderRoutes) {
       _needsLeaderRouteRefresh = true;
-
       return;
     }
 
@@ -1512,7 +2285,6 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
     final requestId = ++_leaderRouteRequestId;
 
     final leader = _leaderLatLng;
-
     final targets = _convoyRouteTargets;
 
     try {
@@ -1523,17 +2295,19 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
           return;
         }
 
-        setState(_leaderRoutes.clear);
+        setState(() {
+          _leaderRoutes.clear();
+        });
 
         return;
       }
-
-      _lastLeaderRouteRefreshAt = DateTime.now();
 
       if (_leaderRoutes.isNotEmpty &&
           !_leaderRouteEndpointsChanged(leader, targets)) {
         return;
       }
+
+      _lastLeaderRouteRefreshAt = DateTime.now();
 
       final routes = <String, List<LatLng>>{};
 
@@ -1544,8 +2318,18 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
             end: target.value,
           );
 
-          routes[target.key] = route.geometry;
-        } catch (_) {}
+          final geometry = _cleanRoute(route.geometry);
+
+          if (geometry.isNotEmpty) {
+            routes[target.key] = geometry;
+          }
+        } catch (error) {
+          debugPrint('[OpenTrail] Convoy route failed: $error');
+        }
+
+        if (!mounted || requestId != _leaderRouteRequestId) {
+          return;
+        }
       }
 
       if (!mounted || requestId != _leaderRouteRequestId) {
@@ -1604,16 +2388,20 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
     try {
       await HapticFeedback.heavyImpact();
 
-      setState(() {
-        _sosOverlayKey = UniqueKey();
-      });
+      if (mounted) {
+        setState(() {
+          _sosOverlayKey = UniqueKey();
+        });
+      }
 
       await _liveLocationService.setSOS(
         rideId: widget.rideDocumentId!,
         uid: uid,
         active: newState,
       );
-    } catch (_) {
+    } catch (error) {
+      debugPrint('[OpenTrail] SOS update failed: $error');
+
       if (!mounted) {
         return;
       }
@@ -1643,8 +2431,6 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
 
     _restoredFromCache = true;
 
-    _resumeNavigationAfterLocation = snapshot.isNavigating;
-
     _currentRide = snapshot.currentRide ?? widget.initialRide;
 
     _currentPosition = snapshot.currentPosition;
@@ -1671,7 +2457,9 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
 
     _remainingDurationSeconds = snapshot.remainingDurationSeconds;
 
-    _isNavigating = snapshot.isNavigating;
+    _isNavigating = false;
+
+    _hasReachedDestination = snapshot.hasReachedDestination;
 
     _routeReceived = snapshot.routeReceived;
 
@@ -1702,6 +2490,24 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
     _otherRiders = List.of(snapshot.otherRiders);
 
     _searchedLocationLabel = snapshot.searchedLocationLabel;
+
+    _lastBuiltDestinationKey = snapshot.lastBuiltDestinationKey;
+
+    _lastNavigationRemainingRoute = List<LatLng>.of(_remainingRoute);
+
+    _lastNavigationCompletedRoute = List<LatLng>.of(_completedRoute);
+
+    if (_currentPosition != null) {
+      _lastRenderedPosition = LatLng(
+        _currentPosition!.latitude,
+        _currentPosition!.longitude,
+      );
+    }
+
+    if (_currentRide?.status == RideStatus.ended) {
+      _isNavigating = false;
+      _hasReachedDestination = false;
+    }
   }
 
   void _persistState() {
@@ -1730,7 +2536,7 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
       routeDurationSeconds: _routeDurationSeconds,
       remainingDistanceMeters: _remainingDistanceMeters,
       remainingDurationSeconds: _remainingDurationSeconds,
-      isNavigating: _isNavigating,
+      hasReachedDestination: _hasReachedDestination,
       routeReceived: _routeReceived,
       steps: List.of(_steps),
       currentStep: _currentStep,
@@ -1745,6 +2551,7 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
       },
       allRiders: List.of(_allRiders),
       searchedLocationLabel: _searchedLocationLabel,
+      lastBuiltDestinationKey: _lastBuiltDestinationKey,
     );
   }
 
@@ -1781,7 +2588,11 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
   }
 
   String get _routeDurationLabel {
-    final seconds = (_remainingDurationMetersSafe).round();
+    final seconds = _remainingDurationSecondsSafe.round();
+
+    if (seconds <= 0) {
+      return "0 min";
+    }
 
     final minutes = (seconds / 60).ceil();
 
@@ -1797,17 +2608,25 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
       return "$hours hr";
     }
 
-    return "$hours hr $remainingMinutes min";
+    return "$hours hr "
+        "$remainingMinutes min";
   }
 
-  double get _remainingDurationMetersSafe => _remainingDurationSeconds ?? 0;
+  double get _remainingDurationSecondsSafe => _remainingDurationSeconds ?? 0;
 
   @override
   void dispose() {
     _persistState();
 
-    _searchController.dispose();
+    ++_rideRouteRequestId;
+    ++_meetingRouteRequestId;
+    ++_destinationChangeRequestId;
+    ++_searchRequestId;
+    ++_waypointSearchRequestId;
+    ++_leaderRouteRequestId;
+    ++_rideListenerRequestId;
 
+    _searchController.dispose();
     _waypointSearchController.dispose();
 
     _positionSubscription?.cancel();
@@ -1817,16 +2636,14 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
     _navigationService.dispose();
 
     _memberLocationsSubscription?.cancel();
-
     _rideSubscription?.cancel();
-
     _waypointSubscription?.cancel();
 
     _turnBannerTimer?.cancel();
-
     _leaderRouteRefreshTimer?.cancel();
 
     _searchDebounce?.cancel();
+    _waypointSearchDebounce?.cancel();
 
     super.dispose();
   }
@@ -1841,7 +2658,6 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
 
     return PopScope(
       canPop: !_showSearch && !_showWaypointSearch,
-
       onPopInvokedWithResult: (didPop, result) {
         if (!didPop) {
           if (_showSearch) {
@@ -1855,43 +2671,26 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
           }
         }
       },
-
       child: GlassScaffold(
         body: Stack(
           children: [
             MapView(
               mapController: _animatedMapController.mapController,
-
               initialCenter: _initialMapCenter,
-
               initialZoom: _initialMapZoom,
-
               isSatelliteMode: isSatelliteMode,
-
               currentPosition: _currentPosition,
-
-              navigationPosition: _navigationService.state?.currentPosition,
-
+              navigationPosition: null,
               searchedLocation: _searchedLocation,
-
               completedRoute: _completedRoute,
-
               remainingRoute: _remainingRoute,
-
               otherRiders: _otherRiders,
-
               leaderRoutes: _leaderRoutes,
-
               waypoints: _waypoints,
-
               onWaypointTap: _showWaypointInfo,
-
               cachedUserName: _cachedUserName,
-
               isLeader: _isLeader,
-
               meetingPoint: _meetingPoint,
-
               meetingPointRoute: _meetingPointRoute,
             ),
 
@@ -1918,29 +2717,18 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
                               opacity: (!_showSearch && !_showWaypointSearch)
                                   ? 1
                                   : 0,
-
                               duration: const Duration(milliseconds: 200),
-
                               child: IgnorePointer(
                                 ignoring: _showSearch || _showWaypointSearch,
-
                                 child: RideInfoCard(
                                   ride: _currentRide,
-
                                   distance: _routeDistanceLabel,
-
                                   duration: _routeDurationLabel,
-
                                   navigationService: _navigationService,
-
                                   riders: _allRiders,
-
                                   currentUserName: _cachedUserName,
-
                                   currentUserId: currentUserId,
-
                                   isLeader: _isLeader,
-
                                   isNavigating: _isNavigating,
                                 ),
                               ),
@@ -1948,17 +2736,12 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
 
                             AnimatedOpacity(
                               opacity: _showSearch ? 1 : 0,
-
                               duration: const Duration(milliseconds: 200),
-
                               child: IgnorePointer(
                                 ignoring: !_showSearch,
-
                                 child: InlineSearchBar(
                                   controller: _searchController,
-
                                   searchQuery: _searchQuery,
-
                                   onChanged: (value) {
                                     setState(() {
                                       _searchQuery = value;
@@ -1966,7 +2749,6 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
 
                                     _performSearch(value);
                                   },
-
                                   onCloseSearch: _closeSearch,
                                 ),
                               ),
@@ -1974,17 +2756,12 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
 
                             AnimatedOpacity(
                               opacity: _showWaypointSearch ? 1 : 0,
-
                               duration: const Duration(milliseconds: 200),
-
                               child: IgnorePointer(
                                 ignoring: !_showWaypointSearch,
-
                                 child: WaypointSearchBar(
                                   controller: _waypointSearchController,
-
                                   searchQuery: _waypointSearchQuery,
-
                                   onChanged: (value) {
                                     setState(() {
                                       _waypointSearchQuery = value;
@@ -1992,7 +2769,6 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
 
                                     _performWaypointSearch(value);
                                   },
-
                                   onClose: _closeWaypointSearch,
                                 ),
                               ),
@@ -2003,9 +2779,7 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
 
                       AnimatedSize(
                         duration: const Duration(milliseconds: 300),
-
                         curve: Curves.fastOutSlowIn,
-
                         child:
                             (_showWaypointSearch &&
                                 _waypointSearchQuery.trim().length >= 2)
@@ -2013,9 +2787,7 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
                                 padding: const EdgeInsets.only(top: 10),
                                 child: WaypointSearchResults(
                                   places: _waypointSearchResults,
-
                                   isLoading: _isWaypointSearching,
-
                                   onPlaceSelected: _onWaypointPlaceSelected,
                                 ),
                               )
@@ -2024,10 +2796,8 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
 
                       AnimatedSwitcher(
                         duration: const Duration(milliseconds: 300),
-
                         child: NavigationBanner(
                           key: const ValueKey('navigation_banner'),
-
                           isVisible:
                               _isNavigating &&
                               !_isSearching &&
@@ -2035,26 +2805,20 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
                               !_showWaypointSearch &&
                               _steps.isNotEmpty &&
                               _showTurnBanner,
-
                           step: _steps.isEmpty ? null : _steps[_currentStep],
-
                           distanceToNextTurn: _distanceToNextTurn,
                         ),
                       ),
 
                       AnimatedSize(
                         duration: const Duration(milliseconds: 300),
-
                         curve: Curves.fastOutSlowIn,
-
                         child: (_showSearch && _searchQuery.trim().length >= 2)
                             ? Padding(
                                 padding: const EdgeInsets.only(top: 10),
                                 child: InlineSearchResults(
                                   places: _searchResults,
-
                                   isLoading: _isSearching,
-
                                   onPlaceSelected: _onLocationSelected,
                                 ),
                               )
@@ -2065,26 +2829,47 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
 
                       AnimatedSwitcher(
                         duration: const Duration(milliseconds: 300),
-
                         switchInCurve: Curves.easeOutCubic,
-
                         switchOutCurve: Curves.easeInCubic,
+                        child:
+                            (_hasReachedDestination &&
+                                _isLeader &&
+                                !_showSearch &&
+                                !_showWaypointSearch)
+                            ? Padding(
+                                padding: const EdgeInsets.only(bottom: 12),
+                                child: SizedBox(
+                                  width: double.infinity,
+                                  height: 52,
+                                  child: GlassButton(
+                                    icon: const Icon(Icons.flag_rounded),
+                                    label: "End Ride",
+                                    shape: LiquidRoundedRectangle(
+                                      borderRadius: 12,
+                                    ),
+                                    onTap: _endRide,
+                                  ),
+                                ),
+                              )
+                            : const SizedBox(key: ValueKey('no_end_ride')),
+                      ),
 
+                      AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 300),
+                        switchInCurve: Curves.easeOutCubic,
+                        switchOutCurve: Curves.easeInCubic,
                         transitionBuilder: (child, animation) {
                           return FadeTransition(
                             opacity: animation,
-
                             child: ScaleTransition(
                               scale: Tween<double>(
                                 begin: 0.9,
                                 end: 1.0,
                               ).animate(animation),
-
                               child: child,
                             ),
                           );
                         },
-
                         child: (!_showSearch && !_showWaypointSearch)
                             ? FloatingControlBar(
                                 key: ValueKey(
@@ -2092,15 +2877,15 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
                                       ? 'leader_toolbar'
                                       : 'rider_toolbar',
                                 ),
-
                                 isLeader: _isLeader,
-
                                 isSatelliteMode: isSatelliteMode,
-
                                 isNavigating: _isNavigating,
-
                                 onSearch: () async {
                                   if (!_isLeader) {
+                                    return;
+                                  }
+
+                                  if (_hasReachedDestination) {
                                     return;
                                   }
 
@@ -2108,35 +2893,51 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
                                     _showSearch = true;
                                   });
                                 },
-
                                 onToggleSatellite: () {
                                   setState(() {
                                     isSatelliteMode = !isSatelliteMode;
                                   });
                                 },
-
                                 onNavigation: () async {
+                                  if (_hasReachedDestination) {
+                                    if (!mounted) {
+                                      return;
+                                    }
+
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(
+                                        content: Text(
+                                          'You have reached the '
+                                          'destination. End the ride '
+                                          'to finish.',
+                                        ),
+                                      ),
+                                    );
+
+                                    return;
+                                  }
+
                                   if (_isNavigating) {
                                     await stopNavigation();
                                   } else {
                                     await startNavigation();
                                   }
                                 },
-
                                 onCenterLocation: () {
-                                  if (_currentPosition == null) {
+                                  final position = _currentPosition;
+
+                                  if (position == null) {
                                     return;
                                   }
 
                                   _animatedMapController.animateTo(
                                     dest: LatLng(
-                                      _currentPosition!.latitude,
-                                      _currentPosition!.longitude,
+                                      position.latitude,
+                                      position.longitude,
                                     ),
                                     zoom: 18,
                                   );
                                 },
-
                                 onAddWaypoint: () async {
                                   if (!_isLeader) {
                                     return;
@@ -2144,7 +2945,6 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
 
                                   await _onAddWaypointPressed();
                                 },
-
                                 onSos: _toggleSOS,
                               )
                             : const SizedBox.shrink(
@@ -2159,13 +2959,11 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
             if (_isLoadingLocation)
               GlassContainer(
                 useOwnLayer: true,
-
                 settings: const LiquidGlassSettings(
                   thickness: 15,
                   blur: 5,
                   refractiveIndex: 15.12,
                 ),
-
                 child: const Center(
                   child: CircularProgressIndicator(
                     color: Colors.white,
@@ -2181,16 +2979,11 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
                   blur: 5,
                   refractiveIndex: 15.12,
                 ),
-
                 width: double.infinity,
-
                 height: double.infinity,
-
                 padding: const EdgeInsets.symmetric(horizontal: 32),
-
                 child: Column(
                   mainAxisAlignment: MainAxisAlignment.center,
-
                   children: [
                     const Icon(
                       CupertinoIcons.location_slash,
@@ -2226,22 +3019,19 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
 
                     SizedBox(
                       width: double.infinity,
-
                       height: 48,
-
                       child: GlassButton(
                         icon: const Icon(Icons.location_on_outlined),
-
                         label: "Turn on Location",
-
                         shape: LiquidRoundedRectangle(borderRadius: 50),
-
                         onTap: () async {
                           await HapticFeedback.heavyImpact();
 
                           await Geolocator.openLocationSettings();
 
-                          _initializeLocation();
+                          if (mounted) {
+                            unawaited(_initializeLocation());
+                          }
                         },
                       ),
                     ),
@@ -2250,9 +3040,7 @@ class _MapPageState extends State<MapPage> with TickerProviderStateMixin {
 
                     GlassButton(
                       icon: const Icon(Icons.replay_outlined),
-
-                      onTap: _initializeLocation,
-
+                      onTap: () => unawaited(_initializeLocation()),
                       label: "Retry Connection",
                     ),
                   ],
@@ -2280,7 +3068,7 @@ class _MapPageSnapshot {
     required this.routeDurationSeconds,
     required this.remainingDistanceMeters,
     required this.remainingDurationSeconds,
-    required this.isNavigating,
+    required this.hasReachedDestination,
     required this.routeReceived,
     required this.steps,
     required this.currentStep,
@@ -2292,6 +3080,7 @@ class _MapPageSnapshot {
     required this.leaderRoutes,
     required this.allRiders,
     required this.searchedLocationLabel,
+    required this.lastBuiltDestinationKey,
   });
 
   final RideModel? currentRide;
@@ -2320,7 +3109,7 @@ class _MapPageSnapshot {
 
   final double? remainingDurationSeconds;
 
-  final bool isNavigating;
+  final bool hasReachedDestination;
 
   final bool routeReceived;
 
@@ -2343,4 +3132,6 @@ class _MapPageSnapshot {
   final List<RiderLocationModel> allRiders;
 
   final String? searchedLocationLabel;
+
+  final String? lastBuiltDestinationKey;
 }

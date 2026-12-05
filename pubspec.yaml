@@ -63,6 +63,9 @@ dependencies:
   url_launcher: ^6.3.2
   package_info_plus: ^10.2.1
   connectivity_plus: ^7.3.1
+  mobile_scanner: ^7.4.0
+  google_fonts: ^8.2.1
+  wakelock_plus: ^1.8.0
 
 flutter_launcher_icons:
   android: true
@@ -79,12 +82,21 @@ dev_dependencies:
   flutter_test:
     sdk: flutter
 
+  flutter_lints: ^6.0.0
+  flutter_native_splash: ^2.4.8
+
+flutter_native_splash:
+  color: "#080908"
+  image: assets/app_icon.png
+  android: true
+  ios: true
+  fullscreen: true
+
   # The "flutter_lints" package below contains a set of recommended lints to
   # encourage good coding practices. The lint set provided by the package is
   # activated in the `analysis_options.yaml` file located at the root of your
   # package. See that file for information about deactivating specific lint
   # rules and activating additional ones.
-  flutter_lints: ^6.0.0
 
 # For information on the generic Dart part of this file, see the
 # following page: https://dart.dev/tools/pub/pubspec
@@ -103,6 +115,7 @@ flutter:
     - assets/g.png
     - assets/pin.png
     - assets/bike.png
+    - assets/app_icon.png
     - .env
   shaders:
     - assets/shaders/sos.frag

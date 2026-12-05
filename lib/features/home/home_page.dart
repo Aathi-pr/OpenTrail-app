@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:google_fonts/google_fonts.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import 'package:open_trail/auth/auth_service.dart';
@@ -644,11 +645,12 @@ class _RecentExpeditionCardState extends State<_RecentExpeditionCard> {
                           ride.communityRideTitle ?? 'Community Expedition',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
+                          style: GoogleFonts.instrumentSerif(
                             color: Color(0xFFF4F4F2),
                             fontSize: 16,
+                            fontStyle: FontStyle.italic,
                             fontWeight: FontWeight.w400,
-                            letterSpacing: -0.3,
+                            letterSpacing: 1,
                           ),
                         ),
 

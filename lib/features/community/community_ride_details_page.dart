@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:google_fonts/google_fonts.dart';
 
 import 'package:open_trail/features/maps/map_page.dart';
 import 'package:open_trail/features/weather/dynamic_weather_background.dart';
@@ -840,12 +841,13 @@ class _CommunityRideDetailsPageState extends State<CommunityRideDetailsPage> {
           _ride.title,
           maxLines: 4,
           overflow: TextOverflow.ellipsis,
-          style: const TextStyle(
+          style:  GoogleFonts.instrumentSerif(
             color: Color(0xFFF4F4F2),
             fontSize: 40,
+            fontStyle: FontStyle.italic,
             fontWeight: FontWeight.w200,
             height: 0.98,
-            letterSpacing: -1.8,
+            letterSpacing: 1,
           ),
         ),
 

@@ -1,6 +1,7 @@
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:google_fonts/google_fonts.dart';
 
 import 'package:open_trail/features/community/community_ride_details_page.dart';
 import 'package:open_trail/features/community/create_community_ride_page.dart';
@@ -705,11 +706,12 @@ class _CommunityRideCardState extends State<_CommunityRideCard> {
           widget.ride.title,
           maxLines: 2,
           overflow: TextOverflow.ellipsis,
-          style: const TextStyle(
+          style:  GoogleFonts.instrumentSerif(
             color: Color(0xFFF4F4F2),
             fontSize: 26,
+            fontStyle: FontStyle.italic,
             fontWeight: FontWeight.w300,
-            letterSpacing: -1.0,
+            letterSpacing: 1,
             height: 1.02,
           ),
         ),

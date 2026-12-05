@@ -12,7 +12,7 @@ import 'route_service.dart';
 class NavigationService extends ChangeNotifier {
   NavigationService(this._routeService);
 
-  static const double _arrivalDistanceMeters = 15;
+  static const double _arrivalDistanceMeters = 50;
   static const double _offRouteDistanceMeters = 40;
   static const double _stepReachedDistanceMeters = 20;
   static const Duration _rerouteCooldown = Duration(seconds: 8);
@@ -71,14 +71,28 @@ class NavigationService extends ChangeNotifier {
     await _gpsSubscription?.cancel();
     _gpsSubscription = null;
 
-    final route = await _routeService.getRoute(start: start, end: destination);
-    _loadRoute(
-      route: route,
-      rawLocation: start,
-      rawPosition: null,
-      destination: destination,
-      navigating: true,
-    );
+    if (_fullRoute.isEmpty ||
+        _state == null ||
+        _state!.destination != destination) {
+      final route = await _routeService.getRoute(
+        start: start,
+        end: destination,
+      );
+
+      _loadRoute(
+        route: route,
+        rawLocation: start,
+        rawPosition: null,
+        destination: destination,
+        navigating: true,
+      );
+    } else {
+      final current = _state!;
+
+      _setState(
+        current.copyWith(navigating: true, arrived: false, rerouting: false),
+      );
+    }
 
     _gpsSubscription = Geolocator.getPositionStream(
       locationSettings: const LocationSettings(
@@ -398,8 +412,6 @@ class NavigationService extends ChangeNotifier {
       );
     }
 
-    // Project AP onto AB using dot(AP, AB) / |AB|^2, then clamp so the snapped
-    // point stays on the finite route segment rather than the infinite line.
     final fraction =
         ((pointX * segmentX + pointY * segmentY) / segmentLengthSquared).clamp(
           0.0,

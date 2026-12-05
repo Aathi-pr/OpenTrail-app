@@ -10,7 +10,7 @@ class RouteService {
   RouteService();
 
   static const String _baseUrl =
-      'https://api.openrouteservice.org/v2/directions/driving-car/geojson';
+      'https://api.heigit.org/openrouteservice/v2/directions/driving-car/geojson';
 
   static const double _routingRadiusMeters = 1000;
 

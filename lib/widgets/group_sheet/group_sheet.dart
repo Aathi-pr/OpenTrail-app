@@ -76,9 +76,6 @@ class _GroupSheetState extends State<GroupSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final joinLink =
-        "opentrail://join-ride?rideId=${Uri.encodeComponent(widget.ride.rideId)}";
-
     final waypoints = widget.ride.waypoints ?? [];
 
     return DraggableScrollableSheet(
@@ -176,6 +173,7 @@ class _GroupSheetState extends State<GroupSheet> {
                               ),
                             ),
                           ),
+                          //todo: implement qr functionality
                           IconButton(
                             visualDensity: VisualDensity.compact,
                             icon: Icon(
@@ -184,28 +182,9 @@ class _GroupSheetState extends State<GroupSheet> {
                               size: 20,
                             ),
                             onPressed: () {
-                              Clipboard.setData(
-                                ClipboardData(text: widget.ride.rideId),
-                              );
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(content: Text("Ride ID copied")),
-                              );
-                            },
-                          ),
-                          IconButton(
-                            visualDensity: VisualDensity.compact,
-                            icon: Icon(
-                              CupertinoIcons.square_on_square,
-                              color: Colors.white.withValues(alpha: 0.8),
-                              size: 20,
-                            ),
-                            onPressed: () {
-                              Clipboard.setData(ClipboardData(text: joinLink));
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(
-                                  content: Text("Join link copied"),
-                                ),
-                              );
+                              ScaffoldMessenger.of(
+                                context,
+                              ).showSnackBar(SnackBar(content: Text('Coming Soon!')));
                             },
                           ),
                         ],
@@ -294,7 +273,7 @@ class _GroupSheetState extends State<GroupSheet> {
 
                   const SizedBox(height: 12),
 
-                  // ================= WAYPOINTS SECTION =================
+                  //  WAYPOINTS SECTION
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [

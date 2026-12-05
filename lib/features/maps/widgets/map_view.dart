@@ -44,7 +44,6 @@ class MapView extends StatelessWidget {
     required this.cachedUserName,
     required this.isLeader,
 
-    // NEW
     this.meetingPoint,
     this.meetingPointRoute,
   });
@@ -75,9 +74,6 @@ class MapView extends StatelessWidget {
   final String cachedUserName;
   final bool isLeader;
 
-  // ============================================================
-  // COMMUNITY RIDE MEETING POINT
-  // ============================================================
 
   final LatLng? meetingPoint;
 
@@ -94,9 +90,6 @@ class MapView extends StatelessWidget {
       ),
 
       children: [
-        // ========================================================
-        // MAP
-        // ========================================================
         TileLayer(
           urlTemplate:
               'https://api.mapbox.com/styles/v1/{id}/tiles/{z}/{x}/{y}?access_token={accessToken}',
@@ -113,12 +106,6 @@ class MapView extends StatelessWidget {
           zoomOffset: -1,
         ),
 
-        // ========================================================
-        // COMMUNITY MEETING ROUTE
-        //
-        // This is intentionally separate from the navigation
-        // route so instant rides are completely unaffected.
-        // ========================================================
         if (meetingPointRoute != null && meetingPointRoute!.length >= 2)
           PolylineLayer(
             polylines: [
@@ -130,9 +117,6 @@ class MapView extends StatelessWidget {
             ],
           ),
 
-        // ========================================================
-        // MEETING POINT MARKER
-        // ========================================================
         if (meetingPoint != null)
           MarkerLayer(
             markers: [
@@ -146,9 +130,6 @@ class MapView extends StatelessWidget {
             ],
           ),
 
-        // ========================================================
-        // CURRENT USER
-        // ========================================================
         if (currentPosition != null)
           UserMarkerLayer(
             currentPosition: currentPosition,
@@ -157,34 +138,19 @@ class MapView extends StatelessWidget {
             isLeader: isLeader,
           ),
 
-        // ========================================================
-        // OTHER RIDERS
-        // ========================================================
         if (otherRiders.isNotEmpty) ConvoyMarkerLayer(riders: otherRiders),
 
-        // ========================================================
-        // DESTINATION
-        // ========================================================
         if (searchedLocation != null)
           DestinationMarkerLayer(destination: searchedLocation!),
 
-        // ========================================================
-        // NAVIGATION ROUTES
-        // ========================================================
         if (completedRoute.isNotEmpty)
           CompletedRouteLayer(route: completedRoute),
 
         if (remainingRoute.isNotEmpty)
           RemainingRouteLayer(route: remainingRoute),
 
-        // ========================================================
-        // LEADER → RIDER ROUTES
-        // ========================================================
         if (leaderRoutes.isNotEmpty) LeaderRouteLayer(routes: leaderRoutes),
 
-        // ========================================================
-        // WAYPOINTS
-        // ========================================================
         if (waypoints.isNotEmpty)
           WaypointLayer(waypoints: waypoints, onWaypointTap: onWaypointTap),
       ],
@@ -192,9 +158,6 @@ class MapView extends StatelessWidget {
   }
 }
 
-// ================================================================
-// MEETING POINT MARKER
-// ================================================================
 
 class _MeetingPointMarker extends StatelessWidget {
   const _MeetingPointMarker();
